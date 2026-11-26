@@ -3,7 +3,8 @@ runs on GitHub's machines for nothing. It watches the box from outside, because 
 
 Every 10 minutes, for each watched repository, it asks:
   * is the box alive?  The controller sets the repository variable CI_BOX_HEARTBEAT every 5 minutes; older than 15 minutes means no.
-  * does a job wait too long?  A queued job that asks for the box's label and has waited over 10 minutes means yes.
+  * does a job wait too long?  A queued job that asks for the box's label and has waited over 30 minutes means yes (not 10: one full
+    run ahead of it is a wait of up to 20 minutes on a healthy box, and on 26 Nov that plain load moved CI off the box).
 If either is wrong it opens an issue (the owner's notification) and deletes the repository's CI_RUNS_ON, so new jobs run on GitHub's
 machines. It puts the variable back after the box has been healthy for 30 minutes, and never flips more than once an hour.
 It restores only a variable it deleted itself, so it never fights the controller's own overflow rule.
@@ -31,7 +32,7 @@ HEARTBEAT = "CI_BOX_HEARTBEAT"
 DISABLED = "CI_BOX_DISABLED"            # the owner's off switch: while it exists on a repository, nothing is restored there
 STATE_VARIABLE = "WATCHDOG_STATE"
 HEARTBEAT_MAX_AGE = 15 * 60
-WAIT_MAX = 10 * 60
+WAIT_MAX = 30 * 60
 HEALTHY_FOR = 30 * 60
 FLIP_MIN = 60 * 60                      # the limit applies to RESTORING only; moving CI to GitHub's machines is never limited
 LOG_ONLY_NOTE_DAYS = 4
@@ -52,6 +53,7 @@ class Observed:
     disabled: bool = False          # the owner's off switch exists
     mode: str = ""                  # the egress mode the box reports in its heartbeat ("enforce", "log-only", "")
     log_only_days: float = 0.0
+    host_out: int | None = 0        # lines the box counted of a VM's user sending from the host (None: "unknown", or the box does not say)
 
 
 @dataclass
@@ -61,11 +63,12 @@ class RepoState:
     healthy_since: float = 0.0      # 0: not healthy now
     issue: int = 0                  # the open issue's number, 0 when none
     noted_log_only: bool = False
+    noted_breakout: bool = False    # a note for the present non-zero count was opened (only a count of 0 lets a new one be opened)
 
 
 @dataclass
 class Action:
-    kind: str       # open_issue, note_issue, delete_variable, restore_variable, comment_issue, close_issue
+    kind: str       # open_issue, note_issue, note_breakout, delete_variable, restore_variable, comment_issue, close_issue
     text: str = ""  # the text, or the variable's name
 
 
@@ -96,6 +99,16 @@ def decide(w: Watched, st: RepoState, obs: Observed, now: float) -> tuple[RepoSt
         st.noted_log_only = True
     if obs.mode == "enforce":
         st.noted_log_only = False
+    # Only the serious number (a VM's user sending from the box) is said, and only as a number: this repository is public. "unknown"
+    # changes nothing: it neither opens a note nor ends the episode of one.
+    breakout_note = None
+    if obs.host_out is not None:
+        if obs.host_out == 0:
+            st.noted_breakout = False
+        elif not st.noted_breakout:
+            breakout_note = Action("note_breakout", f"CI box ({w.label}): the box reports {obs.host_out} signs of a VM reaching for the "
+                                                    f"host since its last daily report. Read the box's daily report and switch the box off until it is understood.")
+            st.noted_breakout = True
     problems = problems_of(obs)
     if problems:
         st.healthy_since = 0.0
@@ -109,7 +122,11 @@ def decide(w: Watched, st: RepoState, obs: Observed, now: float) -> tuple[RepoSt
         if not st.issue:
             actions.append(Action("open_issue", f"CI box ({w.label}): {'; '.join(problems)}. This repository runs its CI on GitHub's "
                                                 f"machines until the box has been healthy for 30 minutes."))
+        if breakout_note:
+            actions.append(breakout_note)
         return st, actions
+    if breakout_note:
+        actions.append(breakout_note)
     if not st.healthy_since:
         st.healthy_since = now
     healthy_for = now - st.healthy_since
@@ -167,6 +184,8 @@ def run(api: Api, watched: list[Watched], now: float) -> dict[str, list[Action]]
                     new.issue = api.open_issue(f"CI box ({w.label})", a.text)
                 elif a.kind == "note_issue":
                     api.open_issue(f"CI box ({w.label}): log-only", a.text)
+                elif a.kind == "note_breakout":
+                    api.open_issue(f"CI box ({w.label}): signs of a break-out", a.text)
                 elif a.kind == "delete_variable":
                     api.delete_variable(w.repo, a.text)
                 elif a.kind == "restore_variable":
@@ -182,6 +201,8 @@ def run(api: Api, watched: list[Watched], now: float) -> dict[str, list[Action]]
                 elif a.kind == "restore_variable":      # not restored after all: still ours to put back (decide() had let go of it)
                     new.we_deleted = sorted(set(new.we_deleted) | {a.text})
                     restore_failed = True
+                elif a.kind == "note_breakout":         # not opened after all: try again on the next pass
+                    new.noted_breakout = st.noted_breakout
                 elif a.kind == "close_issue":           # still open: remember its number, so it is closed on a later pass
                     new.issue = st.issue
             else:
@@ -245,8 +266,10 @@ class GitHub:
             age = now - datetime.fromisoformat(hb["updated_at"].replace("Z", "+00:00")).timestamp()
             mode = (re.search(r"mode=([a-z-]+)", hb.get("value", "")) or [None, ""])[1]
             since = int((re.search(r"since=(\d+)", hb.get("value", "")) or [None, "0"])[1])
+            found = re.search(r"host_out=(\d+)", hb.get("value", ""))
+            signs = int(found[1]) if found else None
         except RuntimeError:
-            age, mode, since = None, "", 0
+            age, mode, since, signs = None, "", 0, None
         existing = set()
         for name in list(w.variables) + [DISABLED]:
             try:
@@ -264,7 +287,7 @@ class GitHub:
                         waited = now - datetime.fromisoformat(job["created_at"].replace("Z", "+00:00")).timestamp()
                         max_wait = max(max_wait, waited)
         days = (now - since) / 86400 if since and mode == "log-only" else 0.0
-        return Observed(age, max_wait, existing - {DISABLED}, DISABLED in existing, mode, days)
+        return Observed(age, max_wait, existing - {DISABLED}, DISABLED in existing, mode, days, signs)
 
     def delete_variable(self, repo: str, name: str) -> None:
         self._req("DELETE", f"/repos/{repo}/actions/variables/{name}", ok=(200, 204, 404))
