@@ -1,0 +1,356 @@
+"""The CI watchdog (plan 7.3). These files go in a separate PUBLIC repository (runner/README.md, step 7), where the workflow
+runs on GitHub's machines for nothing. It watches the box from outside, because a dead box cannot switch itself off.
+
+Every 10 minutes, for each watched repository, it asks:
+  * is the box alive?  The controller sets the repository variable CI_BOX_HEARTBEAT every 5 minutes; older than 15 minutes means no.
+  * does a job wait too long?  A queued job that asks for the box's label and has waited over 10 minutes means yes.
+If either is wrong it opens an issue (the owner's notification) and deletes the repository's CI_RUNS_ON, so new jobs run on GitHub's
+machines. It puts the variable back after the box has been healthy for 30 minutes, and never flips more than once an hour.
+It restores only a variable it deleted itself, so it never fights the controller's own overflow rule.
+
+Credentials: a GitHub App of its own (Actions: read, Variables: read and write on the watched repositories; Issues: write and
+Variables: write on this repository, for its notes). No Administration permission, no runner access. The key comes in as an
+environment variable of the workflow step, is written to a mode-0600 file, and is signed with `openssl`; nothing is printed.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Protocol
+
+HEARTBEAT = "CI_BOX_HEARTBEAT"
+DISABLED = "CI_BOX_DISABLED"            # the owner's off switch: while it exists on a repository, nothing is restored there
+STATE_VARIABLE = "WATCHDOG_STATE"
+HEARTBEAT_MAX_AGE = 15 * 60
+WAIT_MAX = 10 * 60
+HEALTHY_FOR = 30 * 60
+FLIP_MIN = 60 * 60                      # the limit applies to RESTORING only; moving CI to GitHub's machines is never limited
+LOG_ONLY_NOTE_DAYS = 4
+
+
+@dataclass
+class Watched:
+    repo: str            # "owner/repo"
+    label: str           # the box's label for this repository: fw-ci or app-ci (also its name in the public issue texts)
+    variables: dict = field(default_factory=dict)   # name -> value to restore: CI_RUNS_ON and, where a required check has its own, CI_RUNS_ON_ATTACK
+
+
+@dataclass
+class Observed:
+    heartbeat_age: float | None     # seconds; None when the variable does not exist
+    max_wait: float                 # seconds the longest-waiting queued self-hosted job has waited (0: none waits)
+    existing: set = field(default_factory=set)      # which of the watched variables exist now
+    disabled: bool = False          # the owner's off switch exists
+    mode: str = ""                  # the egress mode the box reports in its heartbeat ("enforce", "log-only", "")
+    log_only_days: float = 0.0
+
+
+@dataclass
+class RepoState:
+    we_deleted: list = field(default_factory=list)  # the variables we deleted (the only ones we may restore)
+    last_flip: float = 0.0
+    healthy_since: float = 0.0      # 0: not healthy now
+    issue: int = 0                  # the open issue's number, 0 when none
+    noted_log_only: bool = False
+
+
+@dataclass
+class Action:
+    kind: str       # open_issue, note_issue, delete_variable, restore_variable, comment_issue, close_issue
+    text: str = ""  # the text, or the variable's name
+
+
+def problems_of(obs: Observed) -> list[str]:
+    out = []
+    if obs.heartbeat_age is None:
+        out.append(f"the box has never reported ({HEARTBEAT} does not exist)")
+    elif obs.heartbeat_age > HEARTBEAT_MAX_AGE:
+        out.append(f"the box has not reported for {int(obs.heartbeat_age // 60)} minutes")
+    if obs.max_wait > WAIT_MAX:
+        out.append(f"a job has waited {int(obs.max_wait // 60)} minutes for the box")
+    return out
+
+
+def decide(w: Watched, st: RepoState, obs: Observed, now: float) -> tuple[RepoState, list[Action]]:
+    """What to do now, and the new state. Pure: no clock, no network.
+
+    Moving to GitHub's machines (deleting the variables) happens at once, whenever the box looks wrong, however recently anything
+    changed. Moving back is slow on purpose: 30 minutes of health, an hour since the last change, and never while the owner's off
+    switch exists or for a variable somebody else deleted."""
+    st = RepoState(**{**st.__dict__, "we_deleted": list(st.we_deleted)})
+    actions: list[Action] = []
+    if obs.disabled:
+        st.we_deleted = []                  # the owner switched the box off: we restore nothing, and forget what we deleted
+    if obs.mode == "log-only" and obs.log_only_days > LOG_ONLY_NOTE_DAYS and not st.noted_log_only:
+        actions.append(Action("note_issue", f"CI box ({w.label}): the egress allow-list has been in log-only mode for "
+                                            f"{int(obs.log_only_days)} days. Run `ci-egress-mode set enforce` on the box."))
+        st.noted_log_only = True
+    if obs.mode == "enforce":
+        st.noted_log_only = False
+    problems = problems_of(obs)
+    if problems:
+        st.healthy_since = 0.0
+        # First move the jobs to GitHub's machines, then tell: an issue that cannot be opened must never keep CI on a dead box.
+        gone = [name for name in w.variables if name in obs.existing]
+        for name in gone:
+            actions.append(Action("delete_variable", name))
+        if gone:
+            st.we_deleted = sorted(set(st.we_deleted) | set(gone))
+            st.last_flip = now
+        if not st.issue:
+            actions.append(Action("open_issue", f"CI box ({w.label}): {'; '.join(problems)}. This repository runs its CI on GitHub's "
+                                                f"machines until the box has been healthy for 30 minutes."))
+        return st, actions
+    if not st.healthy_since:
+        st.healthy_since = now
+    healthy_for = now - st.healthy_since
+    if st.we_deleted and healthy_for >= HEALTHY_FOR and now - st.last_flip >= FLIP_MIN:
+        for name in st.we_deleted:
+            if name not in obs.existing and name in w.variables:
+                actions.append(Action("restore_variable", name))
+        st.we_deleted, st.last_flip = [], now
+        if st.issue:
+            actions.append(Action("comment_issue", "The box has been healthy for 30 minutes: CI is back on it."))
+            actions.append(Action("close_issue"))
+            st.issue = 0
+    elif not st.we_deleted and st.issue and healthy_for >= HEALTHY_FOR:
+        # The problem passed without our touching anything (a short wait), or the owner took over: close the note.
+        actions.append(Action("comment_issue", "Healthy again for 30 minutes. Closing."))
+        actions.append(Action("close_issue"))
+        st.issue = 0
+    return st, actions
+
+
+class Api(Protocol):
+    def observe(self, w: Watched, now: float) -> Observed: ...
+    def delete_variable(self, repo: str, name: str) -> None: ...
+    def set_variable(self, repo: str, name: str, value: str) -> None: ...
+    def open_issue(self, title: str, body: str) -> int: ...
+    def comment_issue(self, number: int, body: str) -> None: ...
+    def close_issue(self, number: int) -> None: ...
+    def load_state(self) -> dict: ...
+    def save_state(self, state: dict) -> None: ...
+
+
+def run(api: Api, watched: list[Watched], now: float) -> dict[str, list[Action]]:
+    """One pass over every watched repository. An error on one repository does not stop the others (it is raised at the end)."""
+    state = api.load_state()
+    done: dict[str, list[Action]] = {}
+    errors: list[str] = []
+    deleted: list[str] = []         # "label: variable" of what this pass really deleted, for the line said when the state cannot be saved
+    for w in watched:
+        st = RepoState(**state.get(w.repo, {}))
+        try:
+            obs = api.observe(w, now)
+        except Exception as err:  # noqa: BLE001 - not being able to look at a repository is itself a reason to say so
+            errors.append(f"{w.repo}: could not observe ({type(err).__name__})")
+            continue
+        new, actions = decide(w, st, obs, now)
+        # Each action on its own: one that fails (an issue that cannot be opened) does not stop the ones after it or the other
+        # repository. What decide() planned is what is remembered, so a variable this pass deleted is known for the restore.
+        restore_failed = False
+        for a in actions:
+            if restore_failed and a.kind in ("comment_issue", "close_issue"):
+                new.issue = st.issue                    # CI is not back on the box yet: the issue stays open, and nothing says it is
+                continue
+            try:
+                if a.kind == "open_issue":
+                    new.issue = api.open_issue(f"CI box ({w.label})", a.text)
+                elif a.kind == "note_issue":
+                    api.open_issue(f"CI box ({w.label}): log-only", a.text)
+                elif a.kind == "delete_variable":
+                    api.delete_variable(w.repo, a.text)
+                elif a.kind == "restore_variable":
+                    api.set_variable(w.repo, a.text, w.variables[a.text])
+                elif a.kind == "comment_issue":
+                    api.comment_issue(st.issue or new.issue, a.text)
+                elif a.kind == "close_issue":
+                    api.close_issue(st.issue or new.issue)
+            except Exception as err:  # noqa: BLE001 - said at the end; the pass goes on
+                errors.append(f"{w.repo}: {a.kind} failed ({type(err).__name__})")
+                if a.kind == "delete_variable":         # not deleted after all: do not claim it, so it is tried again next pass
+                    new.we_deleted = [n for n in new.we_deleted if n != a.text or n in st.we_deleted]
+                elif a.kind == "restore_variable":      # not restored after all: still ours to put back (decide() had let go of it)
+                    new.we_deleted = sorted(set(new.we_deleted) | {a.text})
+                    restore_failed = True
+                elif a.kind == "close_issue":           # still open: remember its number, so it is closed on a later pass
+                    new.issue = st.issue
+            else:
+                if a.kind == "delete_variable":
+                    deleted.append(f"{w.label}: {a.text}")
+        state[w.repo] = new.__dict__
+        done[w.repo] = actions
+    try:
+        api.save_state(state)
+    except Exception as err:  # noqa: BLE001
+        errors.append(f"the state could not be saved ({type(err).__name__}), so what this pass deleted will not be put back by itself"
+                      + (f": {', '.join(deleted)}" if deleted else ""))
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    return done
+
+
+# ---- the real GitHub side (not exercised by the tests: it needs the network) -----------------------------------------------
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+class GitHub:
+    def __init__(self, app_id: str, installation_id: str, key_pem: str, own_repo: str):
+        self.app_id, self.installation_id, self.own_repo = app_id, installation_id, own_repo
+        fd, self.key_path = tempfile.mkstemp(prefix="wd-key-")
+        os.write(fd, key_pem.encode())
+        os.close(fd)
+        os.chmod(self.key_path, 0o600)
+        self._token = ""
+
+    def _req(self, method: str, path: str, payload: dict | None = None, token: str | None = None, ok=(200, 201, 204)):
+        headers = {"Authorization": f"Bearer {token or self._token}", "Accept": "application/vnd.github+json",
+                   "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ci-watchdog"}
+        req = urllib.request.Request("https://api.github.com" + path, method=method, headers=headers,
+                                     data=json.dumps(payload).encode() if payload is not None else None)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
+                raw, status = resp.read(), resp.status
+        except urllib.error.HTTPError as err:
+            raw, status = err.read(), err.code
+        if status not in ok:
+            raise RuntimeError(f"{method} {path.split('?')[0]}: status {status}")     # never the body
+        return json.loads(raw) if raw else {}
+
+    def login(self) -> None:
+        now = int(time.time())
+        head = _b64(b'{"alg":"RS256","typ":"JWT"}')
+        claims = _b64(json.dumps({"iat": now - 60, "exp": now + 540, "iss": self.app_id}).encode())
+        sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", self.key_path], input=f"{head}.{claims}".encode(),
+                             capture_output=True, env={"PATH": "/usr/bin:/bin"}, check=True).stdout
+        jwt = f"{head}.{claims}.{_b64(sig)}"
+        self._token = self._req("POST", f"/app/installations/{self.installation_id}/access_tokens", token=jwt)["token"]
+        os.unlink(self.key_path)
+
+    def observe(self, w: Watched, now: float) -> Observed:
+        import re
+        try:
+            hb = self._req("GET", f"/repos/{w.repo}/actions/variables/{HEARTBEAT}")
+            age = now - datetime.fromisoformat(hb["updated_at"].replace("Z", "+00:00")).timestamp()
+            mode = (re.search(r"mode=([a-z-]+)", hb.get("value", "")) or [None, ""])[1]
+            since = int((re.search(r"since=(\d+)", hb.get("value", "")) or [None, "0"])[1])
+        except RuntimeError:
+            age, mode, since = None, "", 0
+        existing = set()
+        for name in list(w.variables) + [DISABLED]:
+            try:
+                self._req("GET", f"/repos/{w.repo}/actions/variables/{name}")
+                existing.add(name)
+            except RuntimeError:
+                pass
+        max_wait = 0.0
+        for state in ("queued", "in_progress"):
+            for run in self._req("GET", f"/repos/{w.repo}/actions/runs?status={state}&per_page=50").get("workflow_runs", []):
+                for job in self._req("GET", f"/repos/{w.repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100").get("jobs", []):
+                    # Any queued job that asks for a self-hosted runner counts, not only one with the box's exact label: a mistyped
+                    # label in the variable would otherwise hang the required checks and be seen by nobody.
+                    if job.get("status") == "queued" and "self-hosted" in job.get("labels", []):
+                        waited = now - datetime.fromisoformat(job["created_at"].replace("Z", "+00:00")).timestamp()
+                        max_wait = max(max_wait, waited)
+        days = (now - since) / 86400 if since and mode == "log-only" else 0.0
+        return Observed(age, max_wait, existing - {DISABLED}, DISABLED in existing, mode, days)
+
+    def delete_variable(self, repo: str, name: str) -> None:
+        self._req("DELETE", f"/repos/{repo}/actions/variables/{name}", ok=(200, 204, 404))
+
+    def set_variable(self, repo: str, name: str, value: str) -> None:
+        try:
+            self._req("PATCH", f"/repos/{repo}/actions/variables/{name}", {"name": name, "value": value})
+        except RuntimeError:
+            self._req("POST", f"/repos/{repo}/actions/variables", {"name": name, "value": value})
+
+    def open_issue(self, title: str, body: str) -> int:
+        return int(self._req("POST", f"/repos/{self.own_repo}/issues", {"title": title, "body": body})["number"])
+
+    def comment_issue(self, number: int, body: str) -> None:
+        self._req("POST", f"/repos/{self.own_repo}/issues/{number}/comments", {"body": body})
+
+    def close_issue(self, number: int) -> None:
+        self._req("PATCH", f"/repos/{self.own_repo}/issues/{number}", {"state": "closed"})
+
+    def load_state(self) -> dict:
+        try:
+            return json.loads(self._req("GET", f"/repos/{self.own_repo}/actions/variables/{STATE_VARIABLE}")["value"])
+        except (RuntimeError, ValueError, KeyError):
+            return {}
+
+    def save_state(self, state: dict) -> None:
+        self.set_variable(self.own_repo, STATE_VARIABLE, json.dumps(state))
+
+
+class ConfigError(ValueError):
+    """The list of watched repositories cannot be used. Its message never holds the list's text."""
+
+
+def load_watched(env: dict[str, str], folder: str = ".") -> list[Watched]:
+    """The repositories to watch. In the public watchdog repository the list is the repository SECRET `WATCHDOG_WATCHED` (the JSON of
+    watchdog-config.example.json on one line), so the names of the private repositories are in no committed file and GitHub stars
+    them in the run log (a repository VARIABLE would be printed there in clear with the step's environment). Without it, the file
+    watchdog-config.json (a private copy of the watchdog may keep it); `WATCHDOG_CONFIG` names another file. A list that is missing,
+    unreadable or empty stops the run: a watchdog that watches nothing must not look healthy."""
+    text = (env.get("WATCHDOG_WATCHED") or "").strip()
+    source = "the secret WATCHDOG_WATCHED"
+    if not text:
+        path = os.path.join(folder, env.get("WATCHDOG_CONFIG") or "watchdog-config.json")
+        source = "the file " + os.path.basename(path)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError:
+            raise ConfigError("no list of repositories to watch: set the repository secret WATCHDOG_WATCHED (runner/README.md, step 7)") from None
+    try:
+        watched = [Watched(**w) for w in json.loads(text)["watched"]]
+    except (ValueError, KeyError, TypeError):
+        raise ConfigError(f"{source} is not the JSON this expects ({{\"watched\": [{{\"repo\", \"label\", \"variables\"}}]}})") from None
+    def usable(w: Watched) -> bool:
+        return (isinstance(w.repo, str) and "/" in w.repo and isinstance(w.label, str) and bool(w.label.strip())
+                and isinstance(w.variables, dict) and bool(w.variables)
+                and all(isinstance(k, str) and isinstance(v, str) for k, v in w.variables.items()))
+    if not watched or not all(usable(w) for w in watched):
+        raise ConfigError(f"{source} names no repository to watch, or one without an owner/name, a label or the variables to delete")
+    return watched
+
+
+def public_text(text: str, watched: list[Watched]) -> str:
+    """`text` as it may be printed into this repository's PUBLIC run log: each watched repository's name becomes its label."""
+    for w in sorted(watched, key=lambda w: -len(w.repo)):
+        text = text.replace(w.repo, f"<{w.label}>").replace(w.repo.split("/", 1)[-1], f"<{w.label}>")
+    return text
+
+
+def main() -> int:
+    watched: list[Watched] = []
+    try:
+        watched = load_watched(dict(os.environ))
+        api = GitHub(os.environ["WATCHDOG_APP_ID"], os.environ["WATCHDOG_INSTALLATION_ID"], os.environ["WATCHDOG_APP_KEY"],
+                     os.environ["GITHUB_REPOSITORY"])
+        api.login()
+        run(api, watched, time.time())
+    except Exception as err:  # noqa: BLE001 - the log of a public repository gets one line, never a traceback with a private name in it
+        try:
+            said = public_text(str(err), watched)
+        except Exception:  # noqa: BLE001 - even the redaction failing prints no more than the kind of error
+            said = "(no more can be said here)"
+        print(f"watchdog failed: {type(err).__name__}: {said}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

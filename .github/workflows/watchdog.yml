@@ -1,0 +1,41 @@
+# Goes in the PUBLIC watchdog repository as .github/workflows/watchdog.yml (runner/README.md). It runs on GitHub's machines.
+# No pull_request trigger, so no outside code ever runs here with the App key. Only the owner's pushes to the default branch
+# change what runs.
+name: watchdog
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch: {}
+concurrency:
+  group: watchdog
+  cancel-in-progress: false
+permissions:
+  contents: write      # only for the monthly keep-alive commit below
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - name: Look at the box and act
+        env:
+          WATCHDOG_APP_ID: ${{ vars.WATCHDOG_APP_ID }}
+          WATCHDOG_INSTALLATION_ID: ${{ vars.WATCHDOG_INSTALLATION_ID }}
+          WATCHDOG_APP_KEY: ${{ secrets.WATCHDOG_APP_KEY }}
+          # The list of watched repositories: a SECRET, so no committed file of this PUBLIC repository names them and the run log
+          # shows *** (a variable's value is printed in clear with the step's environment).
+          WATCHDOG_WATCHED: ${{ secrets.WATCHDOG_WATCHED }}
+        run: python3 watchdog.py
+      # GitHub switches off a public repository's schedule after 60 days without activity: one small commit a month.
+      - name: Keep the schedule alive
+        if: always()      # also after a failing look at the box: the schedule must not lapse while something is wrong
+        run: |
+          month="$(date -u +%Y-%m)"
+          if [ "$(cat keepalive.txt 2>/dev/null || true)" != "$month" ]; then
+            echo "$month" > keepalive.txt
+            git config user.name "ci-watchdog"
+            git config user.email "ci-watchdog@users.noreply.github.com"
+            git add keepalive.txt
+            git commit -m "keep the schedule alive: $month"
+            git push
+          fi
