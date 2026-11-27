@@ -13,6 +13,11 @@ permissions:
   contents: write      # only for the monthly keep-alive commit below
 jobs:
   watch:
+    # Only a first attempt on main does anything. A run started at another ref (a branch, a tag, a pull request ref) or a re-run of an
+    # old run is skipped whole: no step runs, no secret is read, nothing is written, and the run ends "skipped", not failed.
+    if: github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    # The two secrets live in this Environment, whose deployment branches are main only: GitHub gives them to no run of another ref.
+    environment: watchdog
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

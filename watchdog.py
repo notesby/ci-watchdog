@@ -36,6 +36,9 @@ WAIT_MAX = 30 * 60
 HEALTHY_FOR = 30 * 60
 FLIP_MIN = 60 * 60                      # the limit applies to RESTORING only; moving CI to GitHub's machines is never limited
 LOG_ONLY_NOTE_DAYS = 4
+RELEASE_VARIABLE = "CI_RUNS_ON_IMAGES"          # sends the release's image builds to the box; the box's own lane is switched off by deleting it
+RELEASE_AWARE = "CI_WATCHDOG_RELEASE_AWARE"     # set on every run: the route to the box exists only while a watchdog that knows the lane runs
+RELEASE_STUCK = 20 * 60                         # release jobs queued this long with none running: the lane is stuck
 
 
 @dataclass
@@ -43,6 +46,7 @@ class Watched:
     repo: str            # "owner/repo"
     label: str           # the box's label for this repository: fw-ci or app-ci (also its name in the public issue texts)
     variables: dict = field(default_factory=dict)   # name -> value to restore: CI_RUNS_ON and, where a required check has its own, CI_RUNS_ON_ATTACK
+    release_label: str = ""     # the box's label for the release lane (fw-release); empty: this repository has none
 
 
 @dataclass
@@ -54,6 +58,11 @@ class Observed:
     mode: str = ""                  # the egress mode the box reports in its heartbeat ("enforce", "log-only", "")
     log_only_days: float = 0.0
     host_out: int | None = 0        # lines the box counted of a VM's user sending from the host (None: "unknown", or the box does not say)
+    release_wait: float = 0.0       # seconds the longest-waiting queued release job has waited
+    release_running: int = 0        # release jobs in progress
+    release_refused: bool = False   # the heartbeat says the box refused a release job of a run it had confirmed (a re-run), or one that can never be served
+    release_foreign: int = 0        # the heartbeat's count of queued or killed jobs that are not a release's
+    release_idle: float = 1e9       # seconds since a release job last started or finished (a huge number: none seen)
 
 
 @dataclass
@@ -64,11 +73,14 @@ class RepoState:
     issue: int = 0                  # the open issue's number, 0 when none
     noted_log_only: bool = False
     noted_breakout: bool = False    # a note for the present non-zero count was opened (only a count of 0 lets a new one be opened)
+    release_issue: int = 0          # the open issue about the release lane, 0 when none
+    release_healthy_since: float = 0.0
 
 
 @dataclass
 class Action:
-    kind: str       # open_issue, note_issue, note_breakout, delete_variable, restore_variable, comment_issue, close_issue
+    kind: str       # open_issue, note_issue, note_breakout, delete_variable, restore_variable, comment_issue, close_issue, set_marker,
+    #                 open_release_issue, close_release_issue
     text: str = ""  # the text, or the variable's name
 
 
@@ -83,6 +95,30 @@ def problems_of(obs: Observed) -> list[str]:
     return out
 
 
+def release_problems(w: Watched, obs: Observed) -> list[str]:
+    """What is wrong with the release lane alone (the rest of the box being fine). Empty for a repository with no release label."""
+    if not w.release_label:
+        return []
+    out = []
+    if obs.release_refused:
+        out.append("the box refused a release job that it cannot serve")
+    # Stuck is: a release job queued over 20 minutes, none running, AND nothing started or finished for 20 minutes. The serial jobs of a
+    # long release leave a gap of a minute or two between one job and the next, in which none runs: that is not stuck.
+    if obs.release_wait > RELEASE_STUCK and obs.release_running == 0 and obs.release_idle > RELEASE_STUCK:
+        out.append(f"release jobs have waited {int(obs.release_wait // 60)} minutes and none is running")
+    return out
+
+
+def release_issue_text(w: Watched, problems: list[str], obs: Observed) -> str:
+    """Public text: the label, whether a foreign job is queued, where to look and the one command. No repository is named."""
+    foreign = ("A foreign job is queued for the label: cancel it." if obs.release_foreign > 0
+               else "No foreign job is queued for the label.")
+    return (f"CI box ({w.release_label}): {'; '.join(problems)}. Release builds go to GitHub's machines until the lane has been healthy for "
+            f"30 minutes. {foreign} The reason is in the box's journal (the lines that start with release_). A run that went to the box is "
+            f"never re-run with \"Re-run failed jobs\" or gh run rerun: cancel it and start it again hosted with: "
+            f"gh run cancel <run id> -R <repository> && gh workflow run images.yml -R <repository> --ref master -f tag=<tag> -f hosted=true")
+
+
 def decide(w: Watched, st: RepoState, obs: Observed, now: float) -> tuple[RepoState, list[Action]]:
     """What to do now, and the new state. Pure: no clock, no network.
 
@@ -91,6 +127,8 @@ def decide(w: Watched, st: RepoState, obs: Observed, now: float) -> tuple[RepoSt
     switch exists or for a variable somebody else deleted."""
     st = RepoState(**{**st.__dict__, "we_deleted": list(st.we_deleted)})
     actions: list[Action] = []
+    if w.release_label:
+        actions.append(Action("set_marker", str(int(now))))
     if obs.disabled:
         st.we_deleted = []                  # the owner switched the box off: we restore nothing, and forget what we deleted
     if obs.mode == "log-only" and obs.log_only_days > LOG_ONLY_NOTE_DAYS and not st.noted_log_only:
@@ -110,6 +148,7 @@ def decide(w: Watched, st: RepoState, obs: Observed, now: float) -> tuple[RepoSt
                                                     f"host since its last daily report. Read the box's daily report and switch the box off until it is understood.")
             st.noted_breakout = True
     problems = problems_of(obs)
+    rel_problems = release_problems(w, obs)
     if problems:
         st.healthy_since = 0.0
         # First move the jobs to GitHub's machines, then tell: an issue that cannot be opened must never keep CI on a dead box.
@@ -130,12 +169,27 @@ def decide(w: Watched, st: RepoState, obs: Observed, now: float) -> tuple[RepoSt
     if not st.healthy_since:
         st.healthy_since = now
     healthy_for = now - st.healthy_since
+    if rel_problems:
+        # Only the release lane is wrong: switch it, and nothing else, back to GitHub's machines at once.
+        st.release_healthy_since = 0.0
+        if RELEASE_VARIABLE in w.variables and RELEASE_VARIABLE in obs.existing:
+            actions.append(Action("delete_variable", RELEASE_VARIABLE))
+            st.we_deleted = sorted(set(st.we_deleted) | {RELEASE_VARIABLE})
+            st.last_flip = now
+        if not st.release_issue:
+            actions.append(Action("open_release_issue", release_issue_text(w, rel_problems, obs)))
+    else:
+        st.release_healthy_since = st.release_healthy_since or now
+    release_ok = now - st.release_healthy_since >= HEALTHY_FOR if st.release_healthy_since else False
     if st.we_deleted and healthy_for >= HEALTHY_FOR and now - st.last_flip >= FLIP_MIN:
-        for name in st.we_deleted:
+        for name in list(st.we_deleted):
+            if name == RELEASE_VARIABLE and not release_ok:
+                continue                                    # the release lane is not healthy yet: it stays off
             if name not in obs.existing and name in w.variables:
                 actions.append(Action("restore_variable", name))
-        st.we_deleted, st.last_flip = [], now
-        if st.issue:
+            st.we_deleted.remove(name)
+            st.last_flip = now
+        if st.issue and not st.we_deleted:
             actions.append(Action("comment_issue", "The box has been healthy for 30 minutes: CI is back on it."))
             actions.append(Action("close_issue"))
             st.issue = 0
@@ -144,6 +198,9 @@ def decide(w: Watched, st: RepoState, obs: Observed, now: float) -> tuple[RepoSt
         actions.append(Action("comment_issue", "Healthy again for 30 minutes. Closing."))
         actions.append(Action("close_issue"))
         st.issue = 0
+    if st.release_issue and not rel_problems and release_ok and RELEASE_VARIABLE not in st.we_deleted:
+        actions.append(Action("close_release_issue", "The release lane has been healthy for 30 minutes: release builds can use the box again."))
+        st.release_issue = 0
     return st, actions
 
 
@@ -182,6 +239,13 @@ def run(api: Api, watched: list[Watched], now: float) -> dict[str, list[Action]]
             try:
                 if a.kind == "open_issue":
                     new.issue = api.open_issue(f"CI box ({w.label})", a.text)
+                elif a.kind == "set_marker":
+                    api.set_variable(w.repo, RELEASE_AWARE, a.text)
+                elif a.kind == "open_release_issue":
+                    new.release_issue = api.open_issue(f"CI box ({w.release_label})", a.text)
+                elif a.kind == "close_release_issue":
+                    api.comment_issue(st.release_issue or new.release_issue, a.text)
+                    api.close_issue(st.release_issue or new.release_issue)
                 elif a.kind == "note_issue":
                     api.open_issue(f"CI box ({w.label}): log-only", a.text)
                 elif a.kind == "note_breakout":
@@ -205,6 +269,8 @@ def run(api: Api, watched: list[Watched], now: float) -> dict[str, list[Action]]
                     new.noted_breakout = st.noted_breakout
                 elif a.kind == "close_issue":           # still open: remember its number, so it is closed on a later pass
                     new.issue = st.issue
+                elif a.kind == "close_release_issue":
+                    new.release_issue = st.release_issue
             else:
                 if a.kind == "delete_variable":
                     deleted.append(f"{w.label}: {a.text}")
@@ -268,8 +334,10 @@ class GitHub:
             since = int((re.search(r"since=(\d+)", hb.get("value", "")) or [None, "0"])[1])
             found = re.search(r"host_out=(\d+)", hb.get("value", ""))
             signs = int(found[1]) if found else None
+            refused = re.search(r"release_refused=1\b", hb.get("value", "")) is not None
+            foreign = int((re.search(r"release_foreign=(\d+)", hb.get("value", "")) or [None, "0"])[1])
         except RuntimeError:
-            age, mode, since, signs = None, "", 0, None
+            age, mode, since, signs, refused, foreign = None, "", 0, None, False, 0
         existing = set()
         for name in list(w.variables) + [DISABLED]:
             try:
@@ -277,17 +345,31 @@ class GitHub:
                 existing.add(name)
             except RuntimeError:
                 pass
-        max_wait = 0.0
+        max_wait, release_wait, release_running, last_activity = 0.0, 0.0, 0, 0.0
         for state in ("queued", "in_progress"):
             for run in self._req("GET", f"/repos/{w.repo}/actions/runs?status={state}&per_page=50").get("workflow_runs", []):
                 for job in self._req("GET", f"/repos/{w.repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100").get("jobs", []):
                     # Any queued job that asks for a self-hosted runner counts, not only one with the box's exact label: a mistyped
                     # label in the variable would otherwise hang the required checks and be seen by nobody.
-                    if job.get("status") == "queued" and "self-hosted" in job.get("labels", []):
+                    labels = job.get("labels", [])
+                    if w.release_label and w.release_label in labels:
+                        # The release lane's jobs wait in waves and are judged on their own (release_problems), not by the 10-minute rule.
+                        # A queued job's started_at (GitHub may fill it at queue time) is not activity; a finished job's end is.
+                        keys = {"in_progress": ("started_at",), "completed": ("started_at", "completed_at")}.get(job.get("status"), ())
+                        for key in keys:
+                            if job.get(key):
+                                last_activity = max(last_activity, datetime.fromisoformat(job[key].replace("Z", "+00:00")).timestamp())
+                        if job.get("status") == "in_progress":
+                            release_running += 1
+                        elif job.get("status") == "queued":
+                            waited = now - datetime.fromisoformat(job["created_at"].replace("Z", "+00:00")).timestamp()
+                            release_wait = max(release_wait, waited)
+                    elif job.get("status") == "queued" and "self-hosted" in labels:
                         waited = now - datetime.fromisoformat(job["created_at"].replace("Z", "+00:00")).timestamp()
                         max_wait = max(max_wait, waited)
         days = (now - since) / 86400 if since and mode == "log-only" else 0.0
-        return Observed(age, max_wait, existing - {DISABLED}, DISABLED in existing, mode, days, signs)
+        return Observed(age, max_wait, existing - {DISABLED}, DISABLED in existing, mode, days, signs, release_wait, release_running,
+                        refused, foreign, now - last_activity if last_activity else 1e9)
 
     def delete_variable(self, repo: str, name: str) -> None:
         self._req("DELETE", f"/repos/{repo}/actions/variables/{name}", ok=(200, 204, 404))
@@ -344,7 +426,7 @@ def load_watched(env: dict[str, str], folder: str = ".") -> list[Watched]:
     def usable(w: Watched) -> bool:
         return (isinstance(w.repo, str) and "/" in w.repo and isinstance(w.label, str) and bool(w.label.strip())
                 and isinstance(w.variables, dict) and bool(w.variables)
-                and all(isinstance(k, str) and isinstance(v, str) for k, v in w.variables.items()))
+                and all(isinstance(k, str) and isinstance(v, str) for k, v in w.variables.items()) and isinstance(w.release_label, str))
     if not watched or not all(usable(w) for w in watched):
         raise ConfigError(f"{source} names no repository to watch, or one without an owner/name, a label or the variables to delete")
     return watched
