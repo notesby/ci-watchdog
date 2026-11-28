@@ -3,9 +3,14 @@ runs on GitHub's machines for nothing. It watches the box from outside, because 
 
 Every 10 minutes, for each watched repository, it asks:
   * is the box alive?  The controller sets the repository variable CI_BOX_HEARTBEAT every 5 minutes; older than 15 minutes means no.
-  * does a job wait too long?  A queued job that asks for the box's label and has waited over 30 minutes means yes (not 10: one full
-    run ahead of it is a wait of up to 20 minutes on a healthy box, and on 26 Nov that plain load moved CI off the box).
-If either is wrong it opens an issue (the owner's notification) and deletes the repository's CI_RUNS_ON, so new jobs run on GitHub's
+  * does the box serve nothing?  Jobs for the box's label have waited over 20 minutes, none of the box's jobs is running, and none has
+    started or finished for 20 minutes: yes, at once. A busy box always has jobs running, so a long queue on a working box never counts.
+  * does a job wait too long?  A queued job that asks for the box's label and has waited over two hours and ten minutes means yes.
+    That is the box's own limit (long_wait_seconds, two hours on this box by its owner's decision of 27 Nov 2026: a queue on
+    the box is preferred to GitHub's machines) plus one round of this watchdog, so the box's own rule acts first and the watchdog
+    only when the box did not. It was 30 minutes while GitHub ran this every hour or two; started every ten minutes from the
+    cluster, 30 minutes moved CI off a healthy, busy box within the hour (27 Nov 2026, 23:30 UTC).
+If any of these is wrong it opens an issue (the owner's notification) and deletes the repository's CI_RUNS_ON, so new jobs run on GitHub's
 machines. It puts the variable back after the box has been healthy for 30 minutes, and never flips more than once an hour.
 It restores only a variable it deleted itself, so it never fights the controller's own overflow rule.
 
@@ -32,13 +37,15 @@ HEARTBEAT = "CI_BOX_HEARTBEAT"
 DISABLED = "CI_BOX_DISABLED"            # the owner's off switch: while it exists on a repository, nothing is restored there
 STATE_VARIABLE = "WATCHDOG_STATE"
 HEARTBEAT_MAX_AGE = 15 * 60
-WAIT_MAX = 30 * 60
+WAIT_MAX = 2 * 60 * 60 + 10 * 60          # the box's long_wait_seconds (7200) plus one round of this watchdog (600): never before the box's own rule
 HEALTHY_FOR = 30 * 60
 FLIP_MIN = 60 * 60                      # the limit applies to RESTORING only; moving CI to GitHub's machines is never limited
 LOG_ONLY_NOTE_DAYS = 4
 RELEASE_VARIABLE = "CI_RUNS_ON_IMAGES"          # sends the release's image builds to the box; the box's own lane is switched off by deleting it
 RELEASE_AWARE = "CI_WATCHDOG_RELEASE_AWARE"     # set on every run: the route to the box exists only while a watchdog that knows the lane runs
 RELEASE_STUCK = 20 * 60                         # release jobs queued this long with none running: the lane is stuck
+STALL_WAIT = 20 * 60                            # jobs waiting this long for the box, with none of the box's jobs running, may mean it serves nothing
+STALL_IDLE = 20 * 60                            # none of the box's jobs started or finished for this long: with the wait above, the box serves nothing
 
 
 @dataclass
@@ -63,6 +70,8 @@ class Observed:
     release_refused: bool = False   # the heartbeat says the box refused a release job of a run it had confirmed (a re-run), or one that can never be served
     release_foreign: int = 0        # the heartbeat's count of queued or killed jobs that are not a release's
     release_idle: float = 1e9       # seconds since a release job last started or finished (a huge number: none seen)
+    running: int = 1                # the box's own (not release) jobs in progress; the default says "busy", so a caller that does not know never trips the stall rule
+    idle: float = 0.0               # seconds since one of the box's own jobs last started or finished (1e9: none seen); the default says "just now"
 
 
 @dataclass
@@ -92,6 +101,11 @@ def problems_of(obs: Observed) -> list[str]:
         out.append(f"the box has not reported for {int(obs.heartbeat_age // 60)} minutes")
     if obs.max_wait > WAIT_MAX:
         out.append(f"a job has waited {int(obs.max_wait // 60)} minutes for the box")
+    # A box that is alive but serves nothing: jobs wait, none of its jobs runs, and none started or finished for 20 minutes. A busy box
+    # with a long queue always has jobs running, so this never moves a queue off a working box; a gap between two jobs is shorter.
+    if obs.max_wait > STALL_WAIT and obs.running == 0 and obs.idle > STALL_IDLE:
+        said = "has run nothing lately" if obs.idle >= 1e9 else f"has run nothing for {int(obs.idle // 60)} minutes"
+        out.append(f"jobs are waiting ({int(obs.max_wait // 60)} minutes) and the box {said}")
     return out
 
 
@@ -346,6 +360,7 @@ class GitHub:
             except RuntimeError:
                 pass
         max_wait, release_wait, release_running, last_activity = 0.0, 0.0, 0, 0.0
+        running, box_activity = 0, 0.0
         for state in ("queued", "in_progress"):
             for run in self._req("GET", f"/repos/{w.repo}/actions/runs?status={state}&per_page=50").get("workflow_runs", []):
                 for job in self._req("GET", f"/repos/{w.repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100").get("jobs", []):
@@ -364,12 +379,21 @@ class GitHub:
                         elif job.get("status") == "queued":
                             waited = now - datetime.fromisoformat(job["created_at"].replace("Z", "+00:00")).timestamp()
                             release_wait = max(release_wait, waited)
-                    elif job.get("status") == "queued" and "self-hosted" in labels:
-                        waited = now - datetime.fromisoformat(job["created_at"].replace("Z", "+00:00")).timestamp()
-                        max_wait = max(max_wait, waited)
+                    elif "self-hosted" in labels:
+                        # The box's own jobs: what runs or ran counts as activity (as for the release lane), a queued job's wait as before.
+                        keys = {"in_progress": ("started_at",), "completed": ("started_at", "completed_at")}.get(job.get("status"), ())
+                        for key in keys:
+                            if job.get(key):
+                                box_activity = max(box_activity, datetime.fromisoformat(job[key].replace("Z", "+00:00")).timestamp())
+                        if job.get("status") == "in_progress":
+                            running += 1
+                        elif job.get("status") == "queued":
+                            waited = now - datetime.fromisoformat(job["created_at"].replace("Z", "+00:00")).timestamp()
+                            max_wait = max(max_wait, waited)
         days = (now - since) / 86400 if since and mode == "log-only" else 0.0
         return Observed(age, max_wait, existing - {DISABLED}, DISABLED in existing, mode, days, signs, release_wait, release_running,
-                        refused, foreign, now - last_activity if last_activity else 1e9)
+                        refused, foreign, now - last_activity if last_activity else 1e9,
+                        running=running, idle=now - box_activity if box_activity else 1e9)
 
     def delete_variable(self, repo: str, name: str) -> None:
         self._req("DELETE", f"/repos/{repo}/actions/variables/{name}", ok=(200, 204, 404))
