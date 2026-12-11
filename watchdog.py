@@ -463,10 +463,20 @@ def public_text(text: str, watched: list[Watched]) -> str:
     return text
 
 
+def watching_line(watched: list[Watched]) -> str:
+    """One line for the PUBLIC run log: each watched repository by its label, with the names of the variables it deletes and restores
+    (names only: never a repository's name nor a variable's value)."""
+    return "; ".join(f"watching {w.label}: {', '.join(sorted(w.variables))}" for w in watched)
+
+
 def main() -> int:
     watched: list[Watched] = []
     try:
         watched = load_watched(dict(os.environ))
+        try:
+            print(watching_line(watched))   # what this run watches, by label only: the owner's proof that the list was updated
+        except Exception:  # noqa: BLE001 - a line that cannot be printed must never stop the deletes; its text is not repeated
+            pass
         api = GitHub(os.environ["WATCHDOG_APP_ID"], os.environ["WATCHDOG_INSTALLATION_ID"], os.environ["WATCHDOG_APP_KEY"],
                      os.environ["GITHUB_REPOSITORY"])
         api.login()
